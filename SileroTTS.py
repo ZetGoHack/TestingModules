@@ -4,13 +4,19 @@
 #░░░█░░░█░░░░█░░█░█░█░█
 #░░░███░███░░█░░███░███
 
-__version__ = (1, 0, 1)
+__version__ = (1, 1, 0)
 
+import asyncio
+import io
+import logging
 import re
 
 from telethon.tl.custom import Message
+from telethon.tl.types import DocumentAttributeAudio
 
 from .. import loader, utils
+
+logger = logging.getLogger(__name__)
 
 SILERO_USERNAME = "@silero_voice_bot"
 SUB_PROMPT_RE = re.compile(r"Подпишись на канал новостей бота: @([a-zA-Z][a-zA-Z0-9_]{4,30})")
@@ -30,6 +36,46 @@ class SileroTTSMod(loader.Module):
         ),
     }
     
+    async def _to_voice(self, result: Message):
+        """Всегда перегоняет медиа от бота в ogg/opus гс. Возвращает (файл, атрибуты) или None."""
+        if not getattr(result, "media", None):
+            return None
+
+        try:
+            data = await self.client.download_media(result, file=bytes)
+            if not data:
+                return None
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+                "-vn", "-map_metadata", "-1", "-c:a", "libopus", "-b:a", "48k",
+                "-ar", "48000", "-ac", "1", "-application", "voip", "-f", "ogg", "pipe:1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(data), timeout=60)
+            if proc.returncode != 0 or not out:
+                logger.error("ffmpeg failed: %s", err.decode(errors="ignore"))
+                return None
+            duration = self._duration(out)
+        except Exception:
+            logger.exception("Failed to convert audio to voice")
+            return None
+
+        buf = io.BytesIO(out)
+        buf.name = "voice.ogg"
+        return buf, [DocumentAttributeAudio(duration=duration, voice=True)]
+
+    @staticmethod
+    def _duration(data: bytes) -> int:
+        """Длительность ogg/opus по granule position последней страницы (48 кГц)."""
+        try:
+            i = data.rfind(b"OggS")
+            granule = int.from_bytes(data[i + 6:i + 14], "little")
+            return max(1, round(granule / 48000))
+        except Exception:
+            return 0
+
     async def _process_tts(self, message: Message, tts_text: str, caption: str = ""):
         async with self.client.conversation(SILERO_USERNAME) as conv:
             for _ in range(2):
@@ -60,7 +106,16 @@ class SileroTTSMod(loader.Module):
         if message.out:
             await message.delete()
 
-        return await self.client.send_message(message.chat_id, caption, file=result.media, reply_to=getattr(message.reply_to, "reply_to_msg_id", None))
+        reply_to = getattr(message.reply_to, "reply_to_msg_id", None)
+
+        if converted := await self._to_voice(result):
+            file, attrs = converted
+            return await self.client.send_file(
+                message.chat_id, file, caption=caption, voice_note=True,
+                attributes=attrs, reply_to=reply_to,
+            )
+
+        return await self.client.send_message(message.chat_id, caption, file=result.media, reply_to=reply_to)
 
 
     @loader.command()
